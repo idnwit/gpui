@@ -490,8 +490,17 @@ impl WgpuContext {
 
     #[cfg(not(target_family = "wasm"))]
     pub fn instance(display: Option<Box<dyn wgpu::wgt::WgpuHasDisplayHandle>>) -> wgpu::Instance {
+        // Android: GL only. wgpu's adapter fallback tries Vulkan first; when
+        // Vulkan claims the ANativeWindow and then fails to configure, the
+        // GL fallback cannot connect the same window ("already connected to
+        // another API", EGL_BAD_ALLOC) and the app renders nothing. GLES is
+        // universally available on Android, so skip Vulkan entirely there.
+        #[cfg(target_os = "android")]
+        let backends = wgpu::Backends::GL;
+        #[cfg(not(target_os = "android"))]
+        let backends = wgpu::Backends::VULKAN | wgpu::Backends::GL;
         wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::VULKAN | wgpu::Backends::GL,
+            backends,
             flags: wgpu::InstanceFlags::default(),
             backend_options: wgpu::BackendOptions::default(),
             memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
