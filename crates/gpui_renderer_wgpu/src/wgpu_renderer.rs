@@ -1,15 +1,18 @@
+use crate::wgpu_surface::{SurfaceContent, WgpuSurfaceFrame};
 use crate::{CompositorGpuHint, DeviceErrorState, WgpuAtlas, WgpuContext};
 use anyhow::{Context as _, Result};
 use bytemuck::{Pod, Zeroable};
 use gpui::{
-    AtlasTextureId, Bounds, DevicePixels, GpuSpecs, PaintedPath, PrimitiveBatch, ScaledPixels,
-    Scene, Size, get_gamma_correction_ratios, quad_depth, quad_depth_scale,
+    AtlasTextureId, Bounds, DevicePixels, EntityId, GpuSpecs, PaintSurface, PaintedPath,
+    PrimitiveBatch, ScaledPixels, Scene, Size, get_gamma_correction_ratios, quad_depth,
+    quad_depth_scale,
 };
 use gpui_util::collections::FxHashMap;
 use log::warn;
 #[cfg(not(target_family = "wasm"))]
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use smallvec::SmallVec;
+use std::any::Any;
 use std::cell::RefCell;
 use std::num::NonZeroU64;
 use std::ops::Range;
@@ -131,7 +134,6 @@ struct WgpuPipelines {
     mono_sprites: wgpu::RenderPipeline,
     subpixel_sprites: Option<wgpu::RenderPipeline>,
     poly_sprites: wgpu::RenderPipeline,
-    #[allow(dead_code)]
     surfaces: wgpu::RenderPipeline,
     premultiplied_alpha: bool,
 }
@@ -211,8 +213,21 @@ struct CachedTextureBindGroup {
     bind_group: wgpu::BindGroup,
 }
 
+/// GPU state of one application-drawn surface, kept while the surface is painted.
+struct SurfaceState {
+    resources: Box<dyn Any>,
+    params_buffer: wgpu::Buffer,
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    bind_group: wgpu::BindGroup,
+}
+
+/// Surfaces are drawn in the format that needs no conversion on any backend.
+const SURFACE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+
 struct WgpuRendererCore {
     resources: WgpuResources,
+    surfaces: FxHashMap<EntityId, SurfaceState>,
     atlas: Arc<WgpuAtlas>,
     gamma_offset: u64,
     instance_data_capacity: u64,
@@ -710,16 +725,6 @@ impl WgpuRendererCore {
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
@@ -1341,6 +1346,7 @@ impl WgpuRendererCore {
                 globals_bind_group,
                 instance_data,
             },
+            surfaces: FxHashMap::default(),
             atlas,
             gamma_offset,
             instance_data_capacity,
@@ -1479,6 +1485,7 @@ impl WgpuRendererCore {
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("main_encoder"),
                 });
+        draw_surfaces(&self.resources, &mut self.surfaces, scene, &mut encoder);
 
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1606,9 +1613,15 @@ impl WgpuRendererCore {
                             &mut pass,
                         )?;
                     }
-                    // Surfaces are macOS-only for video playback and are not
-                    // implemented by the WGPU renderer.
-                    PrimitiveBatch::Surfaces(_surfaces) => {}
+                    PrimitiveBatch::Surfaces(range) => {
+                        pass.set_pipeline(&self.resources().pipelines.surfaces);
+                        for content in scene.surfaces[range].iter().filter_map(surface_content) {
+                            if let Some(state) = self.surfaces.get(&content.id) {
+                                pass.set_bind_group(1, &state.bind_group, &[]);
+                                pass.draw(0..4, 0..1);
+                            }
+                        }
+                    }
                     // Native views are only composited by the Metal renderer.
                     PrimitiveBatch::NativeViews(_) => {}
                 }
@@ -2825,6 +2838,145 @@ impl gpui::PlatformHeadlessRenderer for WgpuHeadlessRenderer {
     }
 }
 
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+fn surface_content(surface: &PaintSurface) -> Option<&SurfaceContent> {
+    surface.content.0.downcast_ref()
+}
+
+/// On Apple platforms surfaces hold video frames, which only the Metal renderer draws.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn surface_content(_: &PaintSurface) -> Option<&SurfaceContent> {
+    None
+}
+
+/// Draws the scene's surfaces into their textures and forgets those that are gone.
+fn draw_surfaces(
+    resources: &WgpuResources,
+    states: &mut FxHashMap<EntityId, SurfaceState>,
+    scene: &Scene,
+    encoder: &mut wgpu::CommandEncoder,
+) {
+    if states.is_empty() && scene.surfaces.is_empty() {
+        return;
+    }
+    let (device, queue) = (&*resources.device, &*resources.queue);
+    let max_side = device.limits().max_texture_dimension_2d;
+    let mut previous = std::mem::take(states);
+    for paint in &scene.surfaces {
+        let Some(content) = surface_content(paint) else {
+            continue;
+        };
+        let extent = paint.bounds.size;
+        let resolution = content.surface.resolution();
+        let size = [extent.width.0, extent.height.0]
+            .map(|side| ((side * resolution).round().max(1.) as u32).min(max_side));
+        let state = previous.remove(&content.id);
+        let (mut surface_resources, reusable) = match state {
+            Some(state) if [state.texture.width(), state.texture.height()] == size => (
+                state.resources,
+                Some((
+                    state.params_buffer,
+                    state.texture,
+                    state.view,
+                    state.bind_group,
+                )),
+            ),
+            Some(state) => (state.resources, None),
+            None => (
+                content
+                    .surface
+                    .create_resources(device, queue, SURFACE_FORMAT),
+                None,
+            ),
+        };
+        let (params_buffer, texture, view, bind_group) =
+            reusable.unwrap_or_else(|| create_surface_target(resources, size));
+        let params = SurfaceParams {
+            bounds: paint.bounds.into(),
+            content_mask: paint.content_mask.bounds.into(),
+        };
+        queue.write_buffer(&params_buffer, 0, bytemuck::bytes_of(&params));
+        let drawn = content.surface.draw(
+            &mut *surface_resources,
+            WgpuSurfaceFrame {
+                device,
+                queue,
+                encoder,
+                target: &view,
+                size,
+            },
+        );
+        if !drawn {
+            // Another type of surface took over the id: start over with its own resources.
+            log::warn!("Surface {:?} changed its type", content.id);
+            continue;
+        }
+        states.insert(
+            content.id,
+            SurfaceState {
+                resources: surface_resources,
+                params_buffer,
+                texture,
+                view,
+                bind_group,
+            },
+        );
+    }
+}
+
+fn create_surface_target(
+    resources: &WgpuResources,
+    [width, height]: [u32; 2],
+) -> (
+    wgpu::Buffer,
+    wgpu::Texture,
+    wgpu::TextureView,
+    wgpu::BindGroup,
+) {
+    let device = &resources.device;
+    let params_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("surface_params"),
+        size: std::mem::size_of::<SurfaceParams>() as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("surface_texture"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: SURFACE_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("surface_bind_group"),
+        layout: &resources.bind_group_layouts.surfaces,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: params_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(&view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::Sampler(&resources.atlas_sampler),
+            },
+        ],
+    });
+    (params_buffer, texture, view, bind_group)
+}
+
 /// GPU queries a benchmark records around each render pass of a frame.
 trait FrameQueries {
     /// Called before each render pass begins, for the pass's timestamp writes.
@@ -2913,7 +3065,93 @@ mod tests {
         }
     }
 
-    #[cfg(all(target_os = "linux", feature = "bench-support"))]
+    /// Clears its texture to one color and counts how often its resources were created.
+    #[cfg(target_os = "linux")]
+    struct ClearSurface {
+        color: wgpu::Color,
+        created: Rc<std::cell::Cell<usize>>,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl crate::WgpuSurface for ClearSurface {
+        type Resources = ();
+
+        fn create_resources(
+            &self,
+            _: &wgpu::Device,
+            _: &wgpu::Queue,
+            _: wgpu::TextureFormat,
+        ) -> Self::Resources {
+            self.created.set(self.created.get() + 1);
+        }
+
+        fn draw(&self, (): &mut (), frame: WgpuSurfaceFrame<'_>) {
+            frame
+                .encoder
+                .begin_render_pass(&wgpu::RenderPassDescriptor {
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: frame.target,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(self.color),
+                            store: wgpu::StoreOp::Store,
+                        },
+                        depth_slice: None,
+                    })],
+                    ..Default::default()
+                });
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn surfaces_are_composited_in_scene_order_and_keep_their_resources() -> anyhow::Result<()> {
+        use gpui::PlatformHeadlessRenderer as _;
+
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let created = Rc::new(std::cell::Cell::new(0));
+        let scene = |color, surface_width: f32| {
+            let mut scene = Scene::default();
+            scene.insert_primitive(solid_quad(0., 0., 32., 32., gpui::blue()));
+            let bounds = solid_quad(8., 8., surface_width, 16., gpui::blue()).bounds;
+            scene.insert_primitive(PaintSurface {
+                order: 0,
+                bounds,
+                content_mask: ContentMask { bounds },
+                content: gpui::SurfaceContent(crate::wgpu_surface::surface_content(
+                    EntityId::from(1),
+                    ClearSurface {
+                        color,
+                        created: created.clone(),
+                    },
+                )),
+            });
+            scene.insert_primitive(solid_quad(8., 8., 4., 4., gpui::blue()));
+            scene.finish();
+            scene
+        };
+        let size = Size {
+            width: DevicePixels(32),
+            height: DevicePixels(32),
+        };
+
+        let image = renderer.render_scene_to_image(&scene(wgpu::Color::RED, 16.), size)?;
+        assert_eq!(image.get_pixel(16, 16).0, [255, 0, 0, 255]);
+        assert_eq!(image.get_pixel(9, 9).0, [0, 0, 255, 255], "quad on top");
+        assert_eq!(image.get_pixel(28, 16).0, [0, 0, 255, 255], "outside");
+
+        // A transparent surface shows what is below, also after a resize.
+        let image = renderer.render_scene_to_image(&scene(wgpu::Color::TRANSPARENT, 20.), size)?;
+        assert_eq!(image.get_pixel(16, 16).0, [0, 0, 255, 255]);
+        assert_eq!(created.get(), 1);
+
+        renderer.render_scene_to_image(&Scene::default(), size)?;
+        renderer.render_scene_to_image(&scene(wgpu::Color::RED, 16.), size)?;
+        assert_eq!(created.get(), 2, "unpainted surfaces are released");
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
     fn solid_quad(x: f32, y: f32, width: f32, height: f32, color: Hsla) -> Quad {
         let bounds = Bounds {
             origin: Point {

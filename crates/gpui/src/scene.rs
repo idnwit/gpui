@@ -1293,6 +1293,20 @@ pub struct PaintSurface {
     pub content_mask: ContentMask<ScaledPixels>,
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     pub image_buffer: objc2_core_foundation::CFRetained<objc2_core_video::CVPixelBuffer>,
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    pub content: SurfaceContent,
+}
+
+/// Content of a [`PaintSurface`], in a type only the window's renderer knows.
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[derive(Clone)]
+pub struct SurfaceContent(pub Rc<dyn std::any::Any>);
+
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+impl Debug for SurfaceContent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SurfaceContent")
+    }
 }
 
 impl From<PaintSurface> for Primitive {

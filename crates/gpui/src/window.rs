@@ -6341,6 +6341,26 @@ impl Window {
         });
     }
 
+    /// Paint content that only the window's renderer understands into the scene for the next frame
+    /// at the current z-index. Renderers skip content they don't know.
+    ///
+    /// Renderer crates wrap this in a typed function, such as `gpui_renderer_wgpu`'s
+    /// `paint_wgpu_surface`. This method should only be called as part of the paint phase of
+    /// element drawing.
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    pub fn paint_surface(&mut self, bounds: Bounds<Pixels>, content: Rc<dyn Any>) {
+        self.invalidator.debug_assert_paint();
+
+        let bounds = self.snap_bounds(bounds);
+        let content_mask = self.snapped_content_mask();
+        self.next_frame.scene.insert_primitive(crate::PaintSurface {
+            order: 0,
+            bounds,
+            content_mask,
+            content: crate::SurfaceContent(content),
+        });
+    }
+
     /// Removes an image from the sprite atlas.
     pub fn drop_image(&mut self, data: Arc<RenderImage>) -> Result<()> {
         self.image_atlas_cache.request_drop(
