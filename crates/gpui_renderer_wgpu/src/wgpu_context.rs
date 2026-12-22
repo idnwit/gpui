@@ -526,6 +526,18 @@ impl WgpuContext {
     where
         W: raw_window_handle::HasDisplayHandle + std::fmt::Debug + Send + Sync + Clone + 'static,
     {
+        // Android's Vulkan loader connects to the `ANativeWindow` as soon as a Vulkan surface exists,
+        // even without a Vulkan device, and EGL can then no longer connect to that window.
+        if cfg!(target_os = "android") {
+            let instance = Self::instance_with_backends(
+                Some(Box::new(window.clone())),
+                wgpu::Backends::GL.with_env(),
+            );
+            let surface = create_surface(&instance)?;
+            let context = Self::new(instance, &surface, config, compositor_gpu)?;
+            return Ok((surface, context));
+        }
+
         if Self::device_id_filter().is_none() {
             let vulkan = Self::instance_with_backends(
                 Some(Box::new(window.clone())),
@@ -768,7 +780,8 @@ impl WgpuContext {
         let required_usages = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
         let bgra_features = adapter.get_texture_format_features(wgpu::TextureFormat::Bgra8Unorm);
         let rgba_features = adapter.get_texture_format_features(wgpu::TextureFormat::Rgba8Unorm);
-        #[cfg(target_family = "wasm")]
+        // GLES cannot upload BGRA data into the RGBA8 storage wgpu allocates for `Bgra8Unorm`.
+        #[cfg(any(target_family = "wasm", target_os = "android"))]
         if adapter.get_info().backend == wgpu::Backend::Gl
             && rgba_features.allowed_usages.contains(required_usages)
         {
