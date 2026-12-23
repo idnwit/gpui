@@ -4,7 +4,9 @@
 //! renderer then composites at the surface's place in the scene. The renderer owns the GPU
 //! resources, so they follow device recovery and are released once a surface is no longer painted.
 
-use gpui::{Bounds, EntityId, Pixels, Window};
+use gpui::EntityId;
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+use gpui::{Bounds, Pixels, Window};
 use std::any::Any;
 use std::rc::Rc;
 
@@ -65,6 +67,8 @@ pub fn paint_wgpu_surface(
     window.paint_surface(bounds, surface_content(id, surface));
 }
 
+// Only `paint_wgpu_surface` and Linux tests call this.
+#[cfg_attr(any(target_os = "macos", target_os = "ios"), allow(dead_code))]
 pub(crate) fn surface_content(id: EntityId, surface: impl WgpuSurface) -> Rc<dyn Any> {
     Rc::new(SurfaceContent {
         id,
