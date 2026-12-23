@@ -382,6 +382,7 @@ mod tests {
         // Changing the configuration forwards the new value.
         let updated = TextInputConfiguration {
             suggestions: true,
+            secure: true,
             ..custom
         };
         view.update(cx, {
